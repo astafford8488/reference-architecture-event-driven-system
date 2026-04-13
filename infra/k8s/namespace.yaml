@@ -1,0 +1,54 @@
+# =============================================================================
+# Namespace — Logical isolation for all document processing workloads
+# =============================================================================
+#
+# All pipeline resources (API, workers, notifier, configs, secrets) are
+# deployed into this namespace. Network policies restrict cross-namespace
+# traffic. Resource quotas prevent runaway workloads from starving the cluster.
+#
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+    app.kubernetes.io/managed-by: kubectl
+    # Enable Istio sidecar injection if service mesh is installed
+    # istio-injection: enabled
+  annotations:
+    description: "Intelligent Document Processing Pipeline workloads"
+---
+# Resource quota prevents any single namespace from consuming all cluster resources
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: docprocessing-quota
+  namespace: docprocessing
+spec:
+  hard:
+    requests.cpu: "32"
+    requests.memory: "64Gi"
+    limits.cpu: "64"
+    limits.memory: "128Gi"
+    pods: "200"
+    services: "20"
+---
+# Limit ranges set default resource requests/limits for pods that don't specify them
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: docprocessing-limits
+  namespace: docprocessing
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "500m"
+        memory: "512Mi"
+      defaultRequest:
+        cpu: "100m"
+        memory: "128Mi"
+      max:
+        cpu: "4"
+        memory: "8Gi"

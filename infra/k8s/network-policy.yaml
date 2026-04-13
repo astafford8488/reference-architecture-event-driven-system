@@ -1,0 +1,257 @@
+# =============================================================================
+# Network Policies — Microsegmentation for defense-in-depth
+# =============================================================================
+#
+# Design Decisions:
+#   - Default-deny ingress for the namespace: all traffic is blocked unless
+#     explicitly allowed by a policy. This follows zero-trust principles.
+#   - Each component gets the minimum network access required:
+#       * API: ingress from nginx, egress to Kafka + Postgres
+#       * Workers: egress to Kafka + Postgres only (no ingress needed)
+#       * Notifier: egress to Kafka + external HTTPS (webhooks)
+#   - DNS (port 53) is always allowed for service discovery
+#   - Prometheus scraping is allowed from the monitoring namespace
+#
+# Note: Network policies require a CNI that supports them (Calico, Cilium,
+# Weave Net). The default AWS VPC CNI does NOT enforce network policies —
+# install Calico overlay or use Cilium.
+#
+# =============================================================================
+
+# =============================================================================
+# Default Deny — block all ingress traffic to the namespace
+# All pods must have explicit ingress rules to receive traffic
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+
+---
+# =============================================================================
+# Default Deny Egress — block all egress traffic from the namespace
+# Forces explicit egress rules for each component
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+
+---
+# =============================================================================
+# DNS Egress — all pods need DNS resolution for service discovery
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# =============================================================================
+# API Network Policy
+# Ingress: from nginx ingress controller + Prometheus scraping
+# Egress: to Kafka (9092), PostgreSQL (5432), and external LLM APIs (443)
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-network-policy
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: api
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow traffic from nginx ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+    # Allow Prometheus to scrape metrics
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    # Kafka brokers (plaintext and TLS)
+    - to:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9093
+    # Allow Kafka via IP (for MSK endpoints outside the cluster)
+    - ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9093
+        - protocol: TCP
+          port: 9094
+        - protocol: TCP
+          port: 9096
+        - protocol: TCP
+          port: 9098
+    # PostgreSQL
+    - ports:
+        - protocol: TCP
+          port: 5432
+    # External HTTPS — needed for LLM API calls (OpenAI, etc.)
+    - ports:
+        - protocol: TCP
+          port: 443
+
+---
+# =============================================================================
+# Worker Network Policy (all worker types)
+# Ingress: Prometheus scraping only
+# Egress: to Kafka (9092) and PostgreSQL (5432) only
+# Workers have NO external internet access — LLM calls go through the API
+# or a dedicated egress proxy
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-network-policy
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow Prometheus to scrape metrics
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # Kafka brokers
+    - ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9093
+        - protocol: TCP
+          port: 9094
+        - protocol: TCP
+          port: 9096
+        - protocol: TCP
+          port: 9098
+    # PostgreSQL
+    - ports:
+        - protocol: TCP
+          port: 5432
+    # External HTTPS — workers calling LLM APIs directly need this
+    # Remove this rule if workers proxy LLM calls through the API service
+    - ports:
+        - protocol: TCP
+          port: 443
+
+---
+# =============================================================================
+# Notifier Network Policy
+# Ingress: Prometheus scraping only
+# Egress: to Kafka (9092) and external HTTPS (443) for webhook delivery
+# Notifier does NOT need PostgreSQL access
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: notifier-network-policy
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: notifier
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: notifier
+      app.kubernetes.io/component: notifier
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow Prometheus to scrape metrics
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # Kafka brokers
+    - ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9093
+        - protocol: TCP
+          port: 9094
+        - protocol: TCP
+          port: 9096
+        - protocol: TCP
+          port: 9098
+    # External HTTPS — webhook delivery to customer endpoints
+    - ports:
+        - protocol: TCP
+          port: 443
+    # External HTTP — some webhook endpoints may use plain HTTP (non-prod)
+    - ports:
+        - protocol: TCP
+          port: 80

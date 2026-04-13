@@ -1,0 +1,416 @@
+# =============================================================================
+# Monitoring — ServiceMonitor + Grafana Dashboard
+# =============================================================================
+#
+# This file configures Prometheus scraping via ServiceMonitor CRDs and provides
+# a pre-built Grafana dashboard as a ConfigMap (auto-provisioned by Grafana's
+# sidecar when using the kube-prometheus-stack Helm chart).
+#
+# Prerequisites:
+#   - kube-prometheus-stack installed (Prometheus Operator + Grafana)
+#   - Grafana sidecar configured to watch ConfigMaps with label
+#     grafana_dashboard: "1"
+#
+# =============================================================================
+
+# =============================================================================
+# ServiceMonitor — API Service
+# Scrapes /metrics on port 8000 from all API pods
+# =============================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: api-monitor
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/part-of: docprocessing
+    release: prometheus  # Must match Prometheus Operator's serviceMonitorSelector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+      app.kubernetes.io/component: api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+  namespaceSelector:
+    matchNames:
+      - docprocessing
+
+---
+# =============================================================================
+# ServiceMonitor — Worker Services
+# Scrapes /metrics on port 9090 from all worker pods via a headless service
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: workers-metrics
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: workers
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/component: worker
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: workers-monitor
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: workers
+    app.kubernetes.io/part-of: docprocessing
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workers
+      app.kubernetes.io/component: worker
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+  namespaceSelector:
+    matchNames:
+      - docprocessing
+
+---
+# =============================================================================
+# ServiceMonitor — Notifier
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: notifier-metrics
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: notifier
+    app.kubernetes.io/component: notifier
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: notifier
+    app.kubernetes.io/component: notifier
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: notifier-monitor
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: notifier
+    app.kubernetes.io/part-of: docprocessing
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notifier
+      app.kubernetes.io/component: notifier
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+  namespaceSelector:
+    matchNames:
+      - docprocessing
+
+---
+# =============================================================================
+# Grafana Dashboard — Document Processing Pipeline Overview
+# =============================================================================
+#
+# This ConfigMap is auto-provisioned by Grafana's sidecar container. The
+# dashboard provides operational visibility across all pipeline stages.
+#
+# Panels:
+#   1. Documents Processed per Minute (by stage)
+#   2. Processing Duration p50/p95/p99 (by stage)
+#   3. Errors by Stage (rate)
+#   4. LLM Call Duration (by worker type)
+#   5. Kafka Consumer Lag (by consumer group)
+#   6. Active Workers (by type)
+#
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-docprocessing
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+    grafana_dashboard: "1"
+data:
+  docprocessing-pipeline.json: |
+    {
+      "annotations": {
+        "list": [
+          {
+            "builtIn": 1,
+            "datasource": "-- Grafana --",
+            "enable": true,
+            "hide": true,
+            "iconColor": "rgba(0, 211, 255, 1)",
+            "name": "Annotations & Alerts",
+            "type": "dashboard"
+          }
+        ]
+      },
+      "description": "Intelligent Document Processing Pipeline - Operational Dashboard",
+      "editable": true,
+      "gnetId": null,
+      "graphTooltip": 1,
+      "links": [],
+      "panels": [
+        {
+          "title": "Pipeline Overview",
+          "type": "row",
+          "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+          "collapsed": false
+        },
+        {
+          "title": "Documents Processed / min",
+          "description": "Rate of documents processed at each pipeline stage",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "opm",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 2,
+                "fillOpacity": 15,
+                "pointSize": 5,
+                "showPoints": "auto"
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum(rate(documents_processed_total{namespace=\"docprocessing\"}[5m])) by (stage) * 60",
+              "legendFormat": "{{ stage }}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "title": "Processing Duration by Stage",
+          "description": "p50, p95, p99 latency for each pipeline stage",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 2,
+                "fillOpacity": 10
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.50, sum(rate(document_processing_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, stage))",
+              "legendFormat": "{{ stage }} p50",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum(rate(document_processing_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, stage))",
+              "legendFormat": "{{ stage }} p95",
+              "refId": "B"
+            },
+            {
+              "expr": "histogram_quantile(0.99, sum(rate(document_processing_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, stage))",
+              "legendFormat": "{{ stage }} p99",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "title": "Errors by Stage",
+          "description": "Error rate per pipeline stage — spikes indicate processing failures",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "opm",
+              "custom": {
+                "drawStyle": "bars",
+                "lineWidth": 1,
+                "fillOpacity": 50
+              },
+              "color": { "mode": "palette-classic" },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 1 },
+                  { "color": "red", "value": 10 }
+                ]
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum(rate(document_processing_errors_total{namespace=\"docprocessing\"}[5m])) by (stage) * 60",
+              "legendFormat": "{{ stage }}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "title": "LLM Call Duration",
+          "description": "External LLM API call latency by worker type",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 2,
+                "fillOpacity": 10
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.50, sum(rate(llm_call_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, worker_type))",
+              "legendFormat": "{{ worker_type }} p50",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum(rate(llm_call_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, worker_type))",
+              "legendFormat": "{{ worker_type }} p95",
+              "refId": "B"
+            },
+            {
+              "expr": "histogram_quantile(0.99, sum(rate(llm_call_duration_seconds_bucket{namespace=\"docprocessing\"}[5m])) by (le, worker_type))",
+              "legendFormat": "{{ worker_type }} p99",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "title": "Kafka Consumer Lag",
+          "description": "Messages waiting to be consumed — rising lag indicates consumers falling behind",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 17 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 2,
+                "fillOpacity": 20
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 1000 },
+                  { "color": "red", "value": 10000 }
+                ]
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "sum(kafka_consumer_group_lag{namespace=\"docprocessing\"}) by (group)",
+              "legendFormat": "{{ group }}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "title": "Active Workers by Type",
+          "description": "Number of running worker pods per stage",
+          "type": "stat",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 17 },
+          "datasource": "Prometheus",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": { "mode": "thresholds" },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 1 },
+                  { "color": "green", "value": 2 }
+                ]
+              }
+            }
+          },
+          "targets": [
+            {
+              "expr": "count(up{namespace=\"docprocessing\", app_kubernetes_io_component=\"worker\"} == 1) by (app_kubernetes_io_name)",
+              "legendFormat": "{{ app_kubernetes_io_name }}",
+              "refId": "A"
+            }
+          ],
+          "options": {
+            "reduceOptions": {
+              "values": false,
+              "calcs": ["lastNotNull"]
+            },
+            "orientation": "auto",
+            "textMode": "auto",
+            "colorMode": "background"
+          }
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 38,
+      "style": "dark",
+      "tags": ["docprocessing", "pipeline", "kafka"],
+      "templating": {
+        "list": [
+          {
+            "allValue": ".*",
+            "current": { "selected": true, "text": "All", "value": "$__all" },
+            "datasource": "Prometheus",
+            "definition": "label_values(documents_processed_total{namespace=\"docprocessing\"}, stage)",
+            "includeAll": true,
+            "label": "Stage",
+            "multi": true,
+            "name": "stage",
+            "query": "label_values(documents_processed_total{namespace=\"docprocessing\"}, stage)",
+            "refresh": 2,
+            "type": "query"
+          }
+        ]
+      },
+      "time": { "from": "now-1h", "to": "now" },
+      "timepicker": {},
+      "timezone": "browser",
+      "title": "Document Processing Pipeline",
+      "uid": "docprocessing-pipeline-v1",
+      "version": 1
+    }

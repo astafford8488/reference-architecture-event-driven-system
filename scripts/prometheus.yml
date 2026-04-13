@@ -1,0 +1,70 @@
+# =============================================================================
+# Prometheus Scrape Configuration
+# =============================================================================
+# Targets all services in the Document Processing Pipeline.
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+scrape_configs:
+  # ---- API Service ----
+  - job_name: "docprocess-api"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+        labels:
+          service: "api"
+          environment: "local"
+
+  # ---- Classification Worker ----
+  - job_name: "docprocess-worker-classifier"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker-classifier:9100"]
+        labels:
+          service: "worker-classifier"
+          environment: "local"
+
+  # ---- Extraction Worker ----
+  - job_name: "docprocess-worker-extractor"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker-extractor:9100"]
+        labels:
+          service: "worker-extractor"
+          environment: "local"
+
+  # ---- Validation Worker ----
+  - job_name: "docprocess-worker-validator"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker-validator:9100"]
+        labels:
+          service: "worker-validator"
+          environment: "local"
+
+  # ---- Storage Worker ----
+  - job_name: "docprocess-worker-storage"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker-storage:9100"]
+        labels:
+          service: "worker-storage"
+          environment: "local"
+
+  # ---- Notifier ----
+  - job_name: "docprocess-notifier"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["notifier:9100"]
+        labels:
+          service: "notifier"
+          environment: "local"
+
+  # ---- Prometheus self-monitoring ----
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

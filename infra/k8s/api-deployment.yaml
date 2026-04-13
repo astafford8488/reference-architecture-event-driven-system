@@ -1,0 +1,212 @@
+# =============================================================================
+# API Service — FastAPI application serving the REST API
+# =============================================================================
+#
+# Design Decisions:
+#   - 2 replicas minimum with PodAntiAffinity to spread across nodes/AZs
+#   - HPA targets 70% CPU — leaves headroom for traffic spikes while
+#     maintaining cost efficiency during steady state
+#   - Readiness probe gates traffic routing — prevents routing to pods still
+#     loading ML models or establishing Kafka/DB connections
+#   - Liveness probe restarts hung processes — uses a higher failure threshold
+#     to avoid false positives during GC pauses or LLM call latency
+#   - Graceful shutdown via preStop hook and terminationGracePeriodSeconds
+#     ensures in-flight requests complete before pod termination
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+      app.kubernetes.io/component: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+        app.kubernetes.io/component: api
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-api
+      terminationGracePeriodSeconds: 30
+
+      # Spread replicas across nodes for high availability
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values: ["api"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: api
+          image: docprocessing/api:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+
+          # Configuration from ConfigMap and Secrets
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Resource management — sized for FastAPI with moderate request volume
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          # Readiness probe — pod only receives traffic when /health returns 200
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            successThreshold: 1
+            failureThreshold: 3
+
+          # Liveness probe — restart the pod if /health fails repeatedly
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            successThreshold: 1
+            failureThreshold: 5
+
+          # Startup probe — gives slow-starting pods time to initialize
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+
+          # Graceful shutdown: stop accepting new requests, drain in-flight
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+# =============================================================================
+# Service — ClusterIP for internal routing via Ingress
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+
+---
+# =============================================================================
+# HPA — Autoscale API pods based on CPU utilization
+# =============================================================================
+#
+# Scales from 2 to 10 replicas. The 70% CPU target provides a balance between
+# responsiveness and cost. For latency-sensitive workloads, consider adding
+# custom metrics (e.g., request queue depth, p99 latency) via KEDA.
+#
+# =============================================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120

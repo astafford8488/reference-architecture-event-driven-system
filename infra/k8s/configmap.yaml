@@ -1,0 +1,79 @@
+# =============================================================================
+# ConfigMap — Non-sensitive application configuration
+# =============================================================================
+#
+# All non-secret configuration is centralized here. Services reference this
+# ConfigMap via envFrom, making configuration changes a single kubectl apply
+# followed by a rolling restart.
+#
+# Values with __PLACEHOLDER__ are intended to be replaced by CI/CD pipelines
+# or Helm/Kustomize overlays per environment.
+#
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docprocessing-config
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/part-of: docprocessing
+    app.kubernetes.io/managed-by: kubectl
+data:
+  # ---------------------------------------------------------------------------
+  # Kafka Configuration
+  # ---------------------------------------------------------------------------
+  KAFKA_BOOTSTRAP_SERVERS: "kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092"
+  KAFKA_CONSUMER_GROUP_PREFIX: "docprocessing"
+  KAFKA_AUTO_OFFSET_RESET: "earliest"
+  KAFKA_MAX_POLL_RECORDS: "10"
+
+  # Topic names — explicit rather than auto-generated for traceability
+  KAFKA_TOPIC_UPLOADED: "document.uploaded"
+  KAFKA_TOPIC_CLASSIFIED: "document.classified"
+  KAFKA_TOPIC_EXTRACTED: "document.extracted"
+  KAFKA_TOPIC_VALIDATED: "document.validated"
+  KAFKA_TOPIC_PROCESSED: "document.processed"
+  KAFKA_TOPIC_FAILED: "document.failed"
+  KAFKA_TOPIC_DLQ: "document.dlq"
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL Configuration (password supplied via Secret)
+  # ---------------------------------------------------------------------------
+  POSTGRES_HOST: "docprocessing-postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "docprocessing"
+  POSTGRES_USER: "docadmin"
+
+  # ---------------------------------------------------------------------------
+  # LLM Provider Configuration
+  # ---------------------------------------------------------------------------
+  LLM_PROVIDER: "openai"
+  LLM_MODEL: "gpt-4o"
+  LLM_MAX_TOKENS: "4096"
+  LLM_TEMPERATURE: "0.1"
+  LLM_TIMEOUT_SECONDS: "30"
+  LLM_MAX_RETRIES: "3"
+
+  # ---------------------------------------------------------------------------
+  # Application Settings
+  # ---------------------------------------------------------------------------
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "json"
+  API_HOST: "0.0.0.0"
+  API_PORT: "8000"
+  API_WORKERS: "4"
+
+  # ---------------------------------------------------------------------------
+  # Observability — OpenTelemetry and tracing
+  # ---------------------------------------------------------------------------
+  OTEL_EXPORTER_ENDPOINT: "http://jaeger-collector.observability:4317"
+  OTEL_SERVICE_NAME: "docprocessing"
+  OTEL_TRACES_SAMPLER: "parentbased_traceidratio"
+  OTEL_TRACES_SAMPLER_ARG: "0.1"
+
+  # ---------------------------------------------------------------------------
+  # S3 Document Storage
+  # ---------------------------------------------------------------------------
+  S3_BUCKET_NAME: "docprocessing-documents"
+  S3_REGION: "us-east-1"
+  S3_PRESIGNED_URL_EXPIRY: "3600"

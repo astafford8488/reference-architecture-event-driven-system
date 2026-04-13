@@ -1,0 +1,30 @@
+# =============================================================================
+# Example Variable Values — Development Environment
+# =============================================================================
+#
+# Copy this file to terraform.tfvars and adjust values for your environment.
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#
+# IMPORTANT: Never commit terraform.tfvars to version control — it may contain
+# sensitive overrides. The .gitignore should exclude *.tfvars files.
+#
+# =============================================================================
+
+region       = "us-east-1"
+environment  = "dev"
+project_name = "docprocessing"
+
+# Networking
+vpc_cidr = "10.0.0.0/16"
+
+# EKS — scale down for dev, scale up for production
+eks_node_instance_type = "t3.large"
+eks_node_count         = 3
+
+# RDS — use db.r6g.large or higher for production workloads
+rds_instance_class = "db.t3.medium"
+
+# Kafka (MSK) — 3 brokers minimum for replication factor 3
+kafka_broker_count  = 3
+kafka_instance_type = "kafka.t3.small"

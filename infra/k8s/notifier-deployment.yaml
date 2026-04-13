@@ -1,0 +1,168 @@
+# =============================================================================
+# Notifier Service — Webhook delivery for pipeline completion events
+# =============================================================================
+#
+# Design Decisions:
+#   - Consumes from document.processed topic to send webhook notifications
+#   - 1 replica baseline (notifications are idempotent, slight delay acceptable)
+#   - Max 5 replicas — webhook delivery is I/O-bound, not CPU-bound
+#   - Higher terminationGracePeriodSeconds to allow in-flight HTTP requests
+#     to complete (webhook endpoints may be slow to respond)
+#   - Separate service account with minimal permissions — notifier only needs
+#     Kafka read access and external HTTPS egress
+#
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notifier
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: notifier
+    app.kubernetes.io/component: notifier
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notifier
+      app.kubernetes.io/component: notifier
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: notifier
+        app.kubernetes.io/component: notifier
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-notifier
+      terminationGracePeriodSeconds: 90
+
+      containers:
+        - name: notifier
+          image: docprocessing/notifier:latest
+          imagePullPolicy: Always
+
+          env:
+            - name: WORKER_TYPE
+              value: "notifier"
+            - name: KAFKA_CONSUMER_GROUP
+              value: "docprocessing-notifier"
+            - name: KAFKA_INPUT_TOPIC
+              value: "document.processed"
+            - name: KAFKA_INPUT_TOPIC_FAILED
+              value: "document.failed"
+            # Webhook delivery settings
+            - name: WEBHOOK_TIMEOUT_SECONDS
+              value: "10"
+            - name: WEBHOOK_MAX_RETRIES
+              value: "3"
+            - name: WEBHOOK_RETRY_BACKOFF_MS
+              value: "1000"
+
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Notifier is I/O-bound: low CPU, moderate memory for request buffering
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test $(find /tmp/health -mmin -1 2>/dev/null | wc -l) -gt 0"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test -f /tmp/health"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: notifier
+  namespace: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: notifier
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: notifier-pdb
+  namespace: docprocessing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notifier

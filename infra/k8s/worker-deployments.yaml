@@ -1,0 +1,689 @@
+# =============================================================================
+# Worker Deployments — Kafka consumers for each pipeline stage
+# =============================================================================
+#
+# Architecture:
+#   All four workers share the same container image but are differentiated by
+#   the WORKER_TYPE environment variable. This pattern reduces build complexity
+#   while allowing independent scaling per stage.
+#
+#   document.uploaded  --> [classifier] --> document.classified
+#   document.classified --> [extractor] --> document.extracted
+#   document.extracted  --> [validator] --> document.validated
+#   document.validated  --> [storage]   --> document.processed
+#
+# Design Decisions:
+#   - Higher memory limits than the API: workers deserialize large document
+#     payloads and LLM responses (classifier/extractor can spike to ~2GB)
+#   - File-based liveness probes: workers don't serve HTTP, so we check for
+#     a /tmp/health file that the consumer loop touches every iteration
+#   - HPA max of 20 replicas: Kafka partition count limits effective parallelism
+#     — scale partitions alongside consumers for true horizontal scaling
+#   - PodDisruptionBudget ensures at least 1 replica survives node drains
+#
+# =============================================================================
+
+# =============================================================================
+# CLASSIFIER WORKER
+# Reads: document.uploaded | Writes: document.classified
+# Calls LLM to determine document type (invoice, contract, receipt, etc.)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-classifier
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: worker-classifier
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-classifier
+      app.kubernetes.io/component: worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-classifier
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-worker
+      terminationGracePeriodSeconds: 60
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values: ["worker-classifier"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: worker
+          image: docprocessing/worker:latest
+          imagePullPolicy: Always
+
+          env:
+            - name: WORKER_TYPE
+              value: "classifier"
+            - name: KAFKA_CONSUMER_GROUP
+              value: "docprocessing-classifier"
+            - name: KAFKA_INPUT_TOPIC
+              value: "document.uploaded"
+            - name: KAFKA_OUTPUT_TOPIC
+              value: "document.classified"
+
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Workers need more memory for LLM payload deserialization
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+
+          # File-based liveness: the consumer loop touches this file each iteration.
+          # If the file is older than 60s, the pod is considered unhealthy.
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test $(find /tmp/health -mmin -1 2>/dev/null | wc -l) -gt 0"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test -f /tmp/health"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-classifier
+  namespace: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-classifier
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker-classifier-pdb
+  namespace: docprocessing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-classifier
+
+---
+# =============================================================================
+# EXTRACTOR WORKER
+# Reads: document.classified | Writes: document.extracted
+# Uses LLM to extract structured fields from classified documents
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-extractor
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: worker-extractor
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-extractor
+      app.kubernetes.io/component: worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-extractor
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-worker
+      terminationGracePeriodSeconds: 60
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values: ["worker-extractor"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: worker
+          image: docprocessing/worker:latest
+          imagePullPolicy: Always
+
+          env:
+            - name: WORKER_TYPE
+              value: "extractor"
+            - name: KAFKA_CONSUMER_GROUP
+              value: "docprocessing-extractor"
+            - name: KAFKA_INPUT_TOPIC
+              value: "document.classified"
+            - name: KAFKA_OUTPUT_TOPIC
+              value: "document.extracted"
+
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Extractor is the most memory-intensive: parses large documents + LLM output
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test $(find /tmp/health -mmin -1 2>/dev/null | wc -l) -gt 0"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test -f /tmp/health"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-extractor
+  namespace: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-extractor
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker-extractor-pdb
+  namespace: docprocessing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-extractor
+
+---
+# =============================================================================
+# VALIDATOR WORKER
+# Reads: document.extracted | Writes: document.validated
+# Validates extracted data against schemas and business rules
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-validator
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: worker-validator
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-validator
+      app.kubernetes.io/component: worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-validator
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-worker
+      terminationGracePeriodSeconds: 60
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values: ["worker-validator"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: worker
+          image: docprocessing/worker:latest
+          imagePullPolicy: Always
+
+          env:
+            - name: WORKER_TYPE
+              value: "validator"
+            - name: KAFKA_CONSUMER_GROUP
+              value: "docprocessing-validator"
+            - name: KAFKA_INPUT_TOPIC
+              value: "document.extracted"
+            - name: KAFKA_OUTPUT_TOPIC
+              value: "document.validated"
+
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Validator is CPU-bound (schema validation) with moderate memory needs
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test $(find /tmp/health -mmin -1 2>/dev/null | wc -l) -gt 0"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test -f /tmp/health"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-validator
+  namespace: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-validator
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker-validator-pdb
+  namespace: docprocessing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-validator
+
+---
+# =============================================================================
+# STORAGE WORKER
+# Reads: document.validated | Writes: document.processed
+# Persists validated data to PostgreSQL and uploads documents to S3
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-storage
+  namespace: docprocessing
+  labels:
+    app.kubernetes.io/name: worker-storage
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: docprocessing
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-storage
+      app.kubernetes.io/component: worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-storage
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: docprocessing
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: docprocessing-worker
+      terminationGracePeriodSeconds: 60
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values: ["worker-storage"]
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: worker
+          image: docprocessing/worker:latest
+          imagePullPolicy: Always
+
+          env:
+            - name: WORKER_TYPE
+              value: "storage"
+            - name: KAFKA_CONSUMER_GROUP
+              value: "docprocessing-storage"
+            - name: KAFKA_INPUT_TOPIC
+              value: "document.validated"
+            - name: KAFKA_OUTPUT_TOPIC
+              value: "document.processed"
+
+          envFrom:
+            - configMapRef:
+                name: docprocessing-config
+            - secretRef:
+                name: docprocessing-secrets
+
+          # Storage worker does I/O (S3 uploads, DB writes) — moderate CPU, higher memory
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test $(find /tmp/health -mmin -1 2>/dev/null | wc -l) -gt 0"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - "test -f /tmp/health"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker-storage
+  namespace: docprocessing
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: worker-storage
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker-storage-pdb
+  namespace: docprocessing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-storage
